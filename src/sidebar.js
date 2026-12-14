@@ -9,7 +9,9 @@ function basename(path) {
 }
 
 function dirname(path) {
-  return String(path).replace(/[\\/][^\\/]*$/, "")
+  const cut = String(path).replace(/[\\/][^\\/]*$/, "")
+  // Windows 盘符根目录：D:\a.md 去掉文件名只剩 "D:"，得补回分隔符才算一个目录
+  return /^[A-Za-z]:$/.test(cut) ? cut + "\\" : cut
 }
 
 // 排序：目录在前；同层按名称，中文按拼音、数字按大小（第2章 < 第10章）、忽略大小写
@@ -139,6 +141,9 @@ export function createSidebar({
   // 右键点在哪一项上：{ dir, path, isDir, name }；空白处右键时 path 为空
   let menuTarget = null
 
+  // 整块重画时把输入框从 DOM 里摘掉会触发 blur，这个标记让 blur 回调别把它当成"用户放弃"
+  let muteBlur = false
+
   const platform = `${navigator.platform || ""} ${navigator.userAgent || ""}`
   const revealLabel = /mac|iphone|ipad/i.test(platform)
     ? "在访达中显示"
@@ -254,8 +259,11 @@ export function createSidebar({
   }
 
   function startPending(dir, kind) {
-    const target = dir || state.root
+    let target = dir || state.root
     if (!target) return
+    // 目标文件夹不在树里（路径写法对不上、外面刚改名）就退回根目录：
+    // 否则输入行没地方挂，点了"新建"什么都不会出现
+    if (target !== state.root && !findTrail(state.nodes, target)) target = state.root
     if (target !== state.root) state.collapsed.delete(target)
     state.pending = { mode: "create", dir: target, kind, depth: depthOf(target) + 1 }
     render()
@@ -263,6 +271,8 @@ export function createSidebar({
     if (input) {
       input.focus()
       input.select()
+      // 在折叠很深 / 列表已滚动时，新建行可能正好在视口外，滚到看得见的地方
+      input.scrollIntoView?.({ block: "nearest" })
     }
   }
 
@@ -281,6 +291,7 @@ export function createSidebar({
     const input = mount.querySelector(".sb-input")
     if (!input) return
     input.focus()
+    input.scrollIntoView?.({ block: "nearest" })
     // 只选中主文件名，扩展名留着
     const dot = target.isDir ? -1 : target.name.lastIndexOf(".")
     if (dot > 0) input.setSelectionRange(0, dot)
@@ -316,7 +327,8 @@ export function createSidebar({
       state.pending = null
       state.pendingEl = null
       render()
-      if (!commit || !value) return
+      // pending 可能已经被外部清掉（换文件夹 / 收起面板），这时什么都别做
+      if (!commit || !value || !pending) return
 
       if (pending.mode === "rename") {
         if (value !== pending.oldName) onRename?.({ path: pending.path, name: value })
@@ -339,7 +351,12 @@ export function createSidebar({
     })
     // 输入法状态下第一次回车往往只是确认候选词，没走到上面的 Enter 分支。
     // 失焦时直接提交，点别处也能建成，别让用户输入完却"什么都没发生"。
-    input.addEventListener("blur", () => finish(true))
+    input.addEventListener("blur", () => {
+      // 整块重画会把输入框从文档里摘掉，浏览器这时也会抛 blur——那不是用户在放弃，
+      // 当成提交的话这次新建就被悄悄收掉了（看起来就是右键点了没反应）。
+      if (muteBlur) return
+      finish(true)
+    })
 
     wrap.append(caret, input)
     return wrap
@@ -451,21 +468,38 @@ export function createSidebar({
       Math.ceil((list.scrollTop + list.clientHeight) / ROW_H) + OVERSCAN
     )
 
-    // 正在输入的那行必须留在 DOM 里：滚出视口会触发 blur，等于把用户打的字丢了
+    // 正在输入的那行必须一直挂在 DOM 上：一旦被摘下来，浏览器会立刻抛 blur，
+    // finish() 就把这次新建 / 重命名收掉——表现就是右键点了没反应。
     let lo = first
     let hi = last
+    let pendingAt = -1
     if (state.pending) {
-      const at = state.flat.findIndex((entry) => entry.kind !== "row")
-      if (at >= 0) {
-        lo = Math.min(lo, at)
-        hi = Math.max(hi, at + 1)
+      pendingAt = state.flat.findIndex((entry) => entry.kind !== "row")
+      if (pendingAt >= 0) {
+        lo = Math.min(lo, pendingAt)
+        hi = Math.max(hi, pendingAt + 1)
       }
     }
 
+    // 输入行原地保留，其余旧行清掉重画
+    const keep = pendingAt >= 0 ? state.pendingEl : null
+    for (const child of [...space.children]) {
+      if (child !== keep) child.remove()
+    }
+
     const frag = document.createDocumentFragment()
-    for (let i = lo; i < hi; i++) frag.appendChild(entryEl(state.flat[i], i))
-    space.textContent = ""
+    for (let i = lo; i < hi; i++) {
+      if (i === pendingAt) continue
+      frag.appendChild(entryEl(state.flat[i], i))
+    }
     space.appendChild(frag)
+
+    if (pendingAt >= 0) {
+      // 新建过输入框（或它上面一次重画时被摘下来过）就补回去；已经在位的话只更新位置
+      const el = entryEl(state.flat[pendingAt], pendingAt)
+      el.style.top = `${pendingAt * ROW_H}px`
+      if (el.parentNode !== space) space.appendChild(el)
+    }
   }
 
   let rafId = 0
@@ -580,6 +614,16 @@ export function createSidebar({
 
   function render() {
     const prevScroll = state.listEl?.scrollTop || 0
+    // 整块重画会把正在输入的框摘掉，浏览器这时会抛 blur；
+    // 先让 blur 闭嘴，免得它把这次新建 / 重命名当成"用户放弃"收掉，还顺便重入一次 render
+    const hadInput = !!mount.querySelector(".sb-input")
+    if (hadInput) {
+      muteBlur = true
+      // 放到微任务里复位：Chromium 是同步抛 blur，WebKit 有时异步，两种都盖住
+      queueMicrotask(() => {
+        muteBlur = false
+      })
+    }
     mount.textContent = ""
     mount.appendChild(headerEl())
     state.listEl = null

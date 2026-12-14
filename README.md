@@ -252,7 +252,7 @@ npm run android
 ## 已知限制
 
 - 数学公式（KaTeX）和 Mermaid 还没做。
-- 代码块只有等宽排版和底色，没有语法高亮。
+- 代码块带轻量语法高亮：自写的行级 tokenizer（`src/highlight.js`），覆盖 JS / TS / PHP / Python / Go / Rust / Java / C / C++ / C# / Swift / Kotlin / Ruby / SQL / Shell / JSON / YAML / TOML / HTML / CSS，认不出的语言回落通用规则；围栏上的语言名会显示在块右上角，但还不能点它切换语言。
 - 没有大纲 / 目录视图。
 - 不能把 `.md` 文件直接拖进窗口打开（图片可以拖入）。
 - 没有导出 PDF / HTML / 图片。

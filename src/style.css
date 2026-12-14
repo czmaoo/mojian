@@ -19,6 +19,15 @@
   /* 同步面板里"新增 / 删除"的标记色，和主题无关但要跟着深浅色走 */
   --diff-add: #3f7a4f;
   --diff-del: #b04a3a;
+  /* 代码高亮 token 色（照 Typora 默认的 One Light） */
+  --tok-kw: #a626a4;
+  --tok-str: #50a14f;
+  --tok-com: #a0a1a7;
+  --tok-num: #986801;
+  --tok-fn: #4078f2;
+  --tok-var: #e45649;
+  --tok-type: #c18401;
+  --tok-tag: #e45649;
 
   /* 正文字号：用户在状态栏调过就会写成行内样式盖掉这里；
      没调过就按默认值——桌面 16，窄屏 17（见文件末尾的窄屏覆盖） */
@@ -42,6 +51,14 @@
     --panel: #232322;
     --diff-add: #7cb08a;
     --diff-del: #e08a78;
+    --tok-kw: #c678dd;
+    --tok-str: #98c379;
+    --tok-com: #7f848e;
+    --tok-num: #d19a66;
+    --tok-fn: #61afef;
+    --tok-var: #e06c75;
+    --tok-type: #e5c07b;
+    --tok-tag: #e06c75;
   }
 }
 
@@ -61,6 +78,14 @@
   --panel: #232322;
   --diff-add: #7cb08a;
   --diff-del: #e08a78;
+  --tok-kw: #c678dd;
+  --tok-str: #98c379;
+  --tok-com: #7f848e;
+  --tok-num: #d19a66;
+  --tok-fn: #61afef;
+  --tok-var: #e06c75;
+  --tok-type: #e5c07b;
+  --tok-tag: #e06c75;
 }
 
 * {
@@ -1281,20 +1306,85 @@ mark {
   font-size: 0.9em;
   line-height: 1.75;
   background: var(--code-bg);
-  padding-left: 14px;
-  padding-right: 14px;
+}
+
+/* CodeMirror 自带的 .cm-line 左右内边距是 6px/2px，会盖掉单类选择器；
+   这里用两个类把内外边距拿回来，代码块才不会贴着边框 */
+.cm-line.md-codeblock {
+  padding-left: 16px;
+  padding-right: 16px;
 }
 
 .md-codeblock .md-syntax {
   color: var(--faint);
 }
 
+/* 开围栏那行只留语言名，右对齐放成 Typora 那种角标；上下留白也靠这两行 */
 .md-fence-top {
   border-radius: 8px 8px 0 0;
+  text-align: right;
+  line-height: 1.2;
 }
 
 .md-fence-bottom {
   border-radius: 0 0 8px 8px;
+  line-height: 1.2;
+}
+
+.md-fence-lang {
+  color: var(--faint);
+  font-size: 0.76em;
+  letter-spacing: 0.04em;
+  padding-right: 2px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 代码高亮：配色和 Typora 默认主题的 One Light / One Dark 一致 */
+
+.md-tok-kw {
+  color: var(--tok-kw);
+}
+
+.md-tok-lit {
+  color: var(--tok-num);
+}
+
+.md-tok-str {
+  color: var(--tok-str);
+}
+
+.md-tok-com {
+  color: var(--tok-com);
+  font-style: italic;
+}
+
+.md-tok-num {
+  color: var(--tok-num);
+}
+
+.md-tok-fn {
+  color: var(--tok-fn);
+}
+
+.md-tok-var {
+  color: var(--tok-var);
+}
+
+.md-tok-type {
+  color: var(--tok-type);
+}
+
+.md-tok-tag {
+  color: var(--tok-tag);
+}
+
+.md-tok-attr {
+  color: var(--tok-num);
+}
+
+.md-tok-key {
+  color: var(--tok-fn);
 }
 
 /* 表格（块级 widget，点击进入源码编辑） */

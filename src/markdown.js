@@ -1,5 +1,6 @@
 import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view"
 import { RangeSet, StateEffect, StateField } from "@codemirror/state"
+import { resolveLang, highlightCached } from "./highlight.js"
 
 /**
  * Markdown 实时排版内核。
@@ -27,6 +28,8 @@ export const sourceMode = StateField.define({
 
 // ---------- 行级规则 ----------
 const RE_FENCE = /^ {0,3}(`{3,}|~{3,})/
+// 带语言名：```php / ```js {highlight}
+const RE_FENCE_INFO = /^ {0,3}(`{3,}|~{3,})(.*)$/
 const RE_HEADING = /^( {0,3})(#{1,6})([ \t]+)/
 const RE_QUOTE = /^( {0,3})(>)([ \t]?)/
 const RE_TASK = /^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)(\[[ xX]\])/
@@ -121,7 +124,24 @@ const MARK = {
   code: Decoration.mark({ class: "md-code" }),
   link: Decoration.mark({ class: "md-link" }),
   url: Decoration.mark({ class: "md-url" }),
-  bullet: Decoration.mark({ class: "md-bullet" })
+  bullet: Decoration.mark({ class: "md-bullet" }),
+  // 代码块开围栏行上留下的语言名（像 Typora 右上角那个小字）
+  fenceLang: Decoration.mark({ class: "md-fence-lang" })
+}
+
+// 代码高亮的 token → 样式。颜色都在 style.css 里，按深浅色各配一套
+const TOKEN = {
+  kw: Decoration.mark({ class: "md-tok-kw" }),
+  lit: Decoration.mark({ class: "md-tok-lit" }),
+  str: Decoration.mark({ class: "md-tok-str" }),
+  com: Decoration.mark({ class: "md-tok-com" }),
+  num: Decoration.mark({ class: "md-tok-num" }),
+  fn: Decoration.mark({ class: "md-tok-fn" }),
+  var: Decoration.mark({ class: "md-tok-var" }),
+  type: Decoration.mark({ class: "md-tok-type" }),
+  tag: Decoration.mark({ class: "md-tok-tag" }),
+  attr: Decoration.mark({ class: "md-tok-attr" }),
+  key: Decoration.mark({ class: "md-tok-key" })
 }
 
 const HIDE = Decoration.replace({})
@@ -579,6 +599,8 @@ function build(view) {
   last = Math.min(doc.lines, last + 2)
 
   let inFence = false
+  let fenceCfg = null
+  let codeState = { block: null }
 
   for (let n = 1; n <= doc.lines; n++) {
     const line = doc.line(n)
@@ -587,17 +609,51 @@ function build(view) {
 
     // 代码围栏
     if (RE_FENCE.test(text)) {
-      if (visible) {
-        ctx.ranges.push((inFence ? LINE.fenceBottom : LINE.fenceTop).range(line.from))
-        ctx.ranges.push(LINE.code.range(line.from))
-        pushHide(ctx, line.from, line.to)
+      if (!inFence) {
+        // 开围栏：把语言名（```php 里的 php）留下，像 Typora 那样当角标显示
+        const m = RE_FENCE_INFO.exec(text)
+        const info = m ? m[2] : ""
+        fenceCfg = resolveLang(info)
+        codeState = { block: null }
+        if (visible) {
+          ctx.ranges.push(LINE.fenceTop.range(line.from))
+          ctx.ranges.push(LINE.code.range(line.from))
+          const infoStart = line.from + (m ? m[0].length - m[2].length : line.to - line.from)
+          const lead = (/^[ \t]*/.exec(info) || [""])[0].length
+          const word = (/^[^\s{]+/.exec(info.slice(lead)) || [""])[0]
+          if (!word) {
+            pushHide(ctx, line.from, line.to)
+          } else {
+            const wordStart = infoStart + lead
+            pushHide(ctx, line.from, wordStart)
+            pushHide(ctx, wordStart + word.length, line.to)
+            ctx.ranges.push(MARK.fenceLang.range(wordStart, wordStart + word.length))
+          }
+        }
+        inFence = true
+      } else {
+        if (visible) {
+          ctx.ranges.push(LINE.fenceBottom.range(line.from))
+          ctx.ranges.push(LINE.code.range(line.from))
+          pushHide(ctx, line.from, line.to)
+        }
+        inFence = false
+        fenceCfg = null
+        codeState = { block: null }
       }
-      inFence = !inFence
       continue
     }
 
     if (inFence) {
-      if (visible) ctx.ranges.push(LINE.code.range(line.from))
+      const { tokens, state: next } = highlightCached(text, fenceCfg, codeState, visible)
+      codeState = next
+      if (visible) {
+        ctx.ranges.push(LINE.code.range(line.from))
+        for (const [s, e, cls] of tokens) {
+          const mark = TOKEN[cls]
+          if (mark && e > s) ctx.ranges.push(mark.range(line.from + s, line.from + e))
+        }
+      }
       continue
     }
 
