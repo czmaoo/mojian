@@ -48,6 +48,18 @@ function allDirPaths(nodes, out = []) {
   return out
 }
 
+/** 按路径找节点（文件或文件夹都行）；找不到返回 null */
+function findNode(nodes, path) {
+  for (const node of nodes || []) {
+    if (node.path === path) return node
+    if (node.isDir) {
+      const found = findNode(node.children, path)
+      if (found) return found
+    }
+  }
+  return null
+}
+
 /** 某个节点的全部祖先文件夹路径；找不到返回 null */
 function findTrail(nodes, path, trail = []) {
   for (const node of nodes || []) {
@@ -683,6 +695,32 @@ export function createSidebar({
     updateTree(nodes) {
       state.nodes = sortTree([...(nodes || [])])
       render()
+    },
+    /**
+     * 新建成功后直接把节点插进树里，别等整棵树重扫完才显示。
+     * 大文件夹里重扫要几百毫秒甚至更久，插进去页面就是立刻的；
+     * 磁盘上的真相随后由轮询（syncTreeIfChanged）校准。
+     * 目标目录不在树里时返回 false，调用方退回整棵重扫。
+     */
+    addEntry(dir, entry) {
+      let siblings = null
+      if (dir === state.root) {
+        siblings = state.nodes
+      } else {
+        const parent = findNode(state.nodes, dir)
+        if (parent?.isDir) siblings = parent.children
+      }
+      if (!siblings) return false
+
+      siblings.push(entry)
+      sortTree(siblings)
+      // 刚建在折叠的文件夹里时，把父目录展开，不然新行看不见
+      state.collapsed.delete(dir)
+      render()
+
+      const at = state.flat.findIndex((e) => e.kind === "row" && e.node.path === entry.path)
+      if (at >= 0) revealIndex(at)
+      return true
     },
     /** 换行高（窄屏 / 手机用），重算完必须重画否则偏移全是错的 */
     setRowHeight(px) {

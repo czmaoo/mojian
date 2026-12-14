@@ -966,7 +966,19 @@ async function createEntry({ dir, kind, name }) {
 
   try {
     const path = await invoke(kind === "dir" ? "create_folder" : "create_file", { dir, name })
-    await refreshTree()
+
+    // 先把新节点插进树里，页面立刻能看到。整棵目录的重新扫描交给后面的
+    // 指纹轮询去校准——大文件夹里重扫要几百毫秒，别让用户干等这一下。
+    const entry = {
+      name: basename(path),
+      path,
+      isDir: kind === "dir",
+      children: []
+    }
+    const inserted = sidebar?.addEntry(dir, entry) ?? false
+
+    // 树里找不到目标目录（路径对不上、外面刚改过名）就退回整棵重扫
+    if (!inserted) await refreshTree()
     // 新建的空文件开在新标签页里，原来的文档还在
     if (kind === "file") showDocument("", basename(path), path)
   } catch (err) {
