@@ -805,10 +805,14 @@ export function createSidebar({
 
   function render() {
     const prevScroll = state.listEl?.scrollTop || 0
+    const oldInput = mount.querySelector(".sb-input")
+    const restoreFocus = oldInput === document.activeElement
+    const selection = restoreFocus
+      ? { start: oldInput.selectionStart, end: oldInput.selectionEnd, direction: oldInput.selectionDirection }
+      : null
     // 整块重画会把正在输入的框摘掉，浏览器这时会抛 blur；
     // 先让 blur 闭嘴，免得它把这次新建 / 重命名当成"用户放弃"收掉，还顺便重入一次 render
-    const hadInput = !!mount.querySelector(".sb-input")
-    if (hadInput) {
+    if (oldInput) {
       muteBlur = true
       // 放到微任务里复位：Chromium 是同步抛 blur，WebKit 有时异步，两种都盖住
       queueMicrotask(() => {
@@ -843,6 +847,17 @@ export function createSidebar({
     // 容器高度刚定下来才有得滚，所以先还原位置再画
     list.scrollTop = prevScroll
     paint()
+
+    // 懒加载目录、后台同步都可能触发这里。输入框一直是同一个 DOM 节点，
+    // 但中间从 document 摘掉再挂回会丢焦点；只恢复本来就聚焦的输入框，
+    // 用户已经点到编辑器时绝不反抢焦点。
+    if (restoreFocus) {
+      const input = state.pendingEl?.querySelector(".sb-input")
+      if (input) {
+        input.focus({ preventScroll: true })
+        if (selection) input.setSelectionRange(selection.start, selection.end, selection.direction)
+      }
+    }
   }
 
   return {

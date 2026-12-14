@@ -1,7 +1,7 @@
 {
   "name": "mojian",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "墨笺 - 跨平台 Markdown 编辑器（Tauri 2 + CodeMirror 6）",
   "license": "MIT",

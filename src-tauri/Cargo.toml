@@ -1,6 +1,6 @@
 [package]
 name = "mojian"
-version = "0.1.0"
+version = "0.1.1"
 description = "墨笺 - 轻量跨平台 Markdown 编辑器"
 authors = ["mojian"]
 license = "MIT"
