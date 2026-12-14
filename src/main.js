@@ -981,6 +981,8 @@ async function createEntry({ dir, kind, name }) {
     if (!inserted) await refreshTree()
     // 新建的空文件开在新标签页里，原来的文档还在
     if (kind === "file") showDocument("", basename(path), path)
+    // 状态栏的改动数要跟上（新建的文件在 git 里是 untracked）
+    gitPanel?.touch()
   } catch (err) {
     await reportError(err, kind === "dir" ? "新建文件夹失败" : "新建文件失败")
   }
