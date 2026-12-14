@@ -101,6 +101,7 @@ export function createSidebar({
   onDelete,
   onReveal,
   onRefresh,
+  onLoadDir,
   onVisibilityChange,
   native = true
 }) {
@@ -117,13 +118,176 @@ export function createSidebar({
     flat: [],
     pendingEl: null,
     listEl: null,
-    spaceEl: null
+    spaceEl: null,
+    // 懒加载：根目录和每个已展开目录各自记录一个后端 marker；
+    // loading 去重，避免一次重画对同一目录发十几个扫描请求
+    rootMarker: null,
+    loading: new Map(),
+    failedDirs: new Set(),
+    knownDirs: new Set(),
+    generation: 0,
+    revealSeq: 0
+  }
+
+  // ---------- 按需读取目录 ----------
+
+  /** 把后端的一层快照原处挂到树上；新发现的目录默认折叠，绝不自动递归扫下去 */
+  function applyListing(listing) {
+    if (!listing?.path || !state.root) return false
+
+    // 浅层快照里的目录都是 childrenLoaded=false。若这个目录之前已经展开读过，
+    // 必须把旧子树带过来，否则根目录只是多了一个文件，所有已展开分支都会被清空。
+    const oldChildren = listing.path === state.root
+      ? state.nodes
+      : findNode(state.nodes, listing.path)?.children || []
+    const oldByPath = new Map((oldChildren || []).map((node) => [node.path, node]))
+    const nodes = sortTree([...(listing.nodes || [])]).map((node) => {
+      const old = oldByPath.get(node.path)
+      if (node.isDir && old?.isDir && old.childrenLoaded === true) {
+        node.children = old.children
+        node.childrenLoaded = true
+        node.dirMarker = old.dirMarker
+      }
+      return node
+    })
+
+    const remember = (items) => {
+      for (const node of items) {
+        if (!node.isDir) continue
+        if (!state.knownDirs.has(node.path)) {
+          state.knownDirs.add(node.path)
+          state.collapsed.add(node.path)
+        }
+      }
+    }
+    remember(nodes)
+
+    if (listing.path === state.root) {
+      state.nodes = nodes
+      state.rootMarker = listing.marker || null
+      return true
+    }
+
+    const node = findNode(state.nodes, listing.path)
+    if (!node?.isDir) return false
+    node.children = nodes
+    node.childrenLoaded = true
+    node.dirMarker = listing.marker || null
+    return true
+  }
+
+  /**
+   * 确保某个目录已经读取。调用方不用 await 也能用：完成后会自己重画；
+   * 需要沿着路径往下定位时则 await 它，一层一层往里走。
+   */
+  function ensureDirectory(path) {
+    if (!state.root || !onLoadDir) return Promise.resolve(false)
+    const isRoot = path === state.root
+    const node = isRoot ? null : findNode(state.nodes, path)
+    if (!isRoot && !node?.isDir) return Promise.resolve(false)
+    if (!isRoot && node.childrenLoaded !== false) return Promise.resolve(true)
+    if (state.failedDirs.has(path)) return Promise.resolve(false)
+    if (state.loading.has(path)) return state.loading.get(path)
+
+    const generation = state.generation
+    const promise = Promise.resolve()
+      .then(() => onLoadDir(path))
+      .then((listing) => {
+        if (generation !== state.generation || !listing) return false
+        const ok = applyListing(listing)
+        if (ok) {
+          state.failedDirs.delete(path)
+          render()
+        }
+        return ok
+      })
+      .catch(() => {
+        if (generation === state.generation) state.failedDirs.add(path)
+        return false
+      })
+      .finally(() => {
+        // 旧工作区的请求晚返回时，不能把新工作区同路径的请求状态删掉
+        if (state.loading.get(path) === promise) state.loading.delete(path)
+        if (generation === state.generation) render()
+      })
+
+    state.loading.set(path, promise)
+    // 先把 caret 换成加载中；finally 里还会再画一次
+    queueMicrotask(() => {
+      if (generation === state.generation) render()
+    })
+    return promise
+  }
+
+  /** 当前已经读过的目录及版本号，后台只检查这些，不碰没展开过的 10 万个文件 */
+  function loadedDirStates() {
+    const out = []
+    if (state.root) out.push({ path: state.root, marker: state.rootMarker || "" })
+    const walk = (nodes) => {
+      for (const node of nodes || []) {
+        if (!node.isDir || node.childrenLoaded === false) continue
+        out.push({ path: node.path, marker: node.dirMarker || "" })
+        walk(node.children)
+      }
+    }
+    walk(state.nodes)
+    return out
+  }
+
+  function pathPrefix() {
+    const root = state.root || ""
+    return /[\\/]$/.test(root) ? root : root + (root.includes("\\") ? "\\" : "/")
+  }
+
+  /** 沿着磁盘路径逐层加载，供恢复标签页、搜索定位等场景使用 */
+  async function revealDeep(path, expandTarget, seq) {
+    if (!path || !state.root) return false
+    if (path !== state.root && !path.startsWith(pathPrefix())) return false
+
+    const ancestors = []
+    let cursor = expandTarget ? path : dirname(path)
+    for (let i = 0; i < 64 && cursor && cursor !== state.root; i++) {
+      if (!cursor.startsWith(pathPrefix())) return false
+      ancestors.push(cursor)
+      const next = dirname(cursor)
+      if (next === cursor) break
+      cursor = next
+    }
+    ancestors.reverse()
+
+    let siblings = state.nodes
+    for (const dirPath of ancestors) {
+      if (seq !== state.revealSeq) return false
+      const node = (siblings || []).find((item) => item.path === dirPath)
+      if (!node?.isDir) return false
+      state.collapsed.delete(node.path)
+      if (node.childrenLoaded === false) {
+        const ok = await ensureDirectory(node.path)
+        if (!ok || seq !== state.revealSeq) return false
+      }
+      siblings = node.children
+    }
+
+    if (seq !== state.revealSeq) return false
+    render()
+    const at = state.flat.findIndex((e) => e.kind === "row" && e.node.path === path)
+    if (at >= 0) revealIndex(at)
+    return at >= 0
   }
 
   // ---------- 展开 / 折叠 ----------
 
   function expandAll() {
-    state.collapsed.clear()
+    // 只展开已经加载的分支。没读过的目录保持折叠，否则「全部展开」在
+    // 10 万文件的库上会瞬间发出整棵树的扫描请求，等于又回到全量扫描。
+    const walk = (nodes) => {
+      for (const node of nodes || []) {
+        if (!node.isDir || node.childrenLoaded === false) continue
+        state.collapsed.delete(node.path)
+        walk(node.children)
+      }
+    }
+    walk(state.nodes)
     render()
   }
 
@@ -396,7 +560,12 @@ export function createSidebar({
         if (pending?.mode === "create" && pending.dir === node.path) {
           out.push({ kind: "create", depth: depth + 1, dir: node.path })
         }
-        flatten(node.children, depth + 1, out)
+        if (node.childrenLoaded === false) {
+          // 展开即加载；ensureDirectory 内部去重，重画不会重复发请求
+          ensureDirectory(node.path)
+        } else {
+          flatten(node.children, depth + 1, out)
+        }
       }
     }
     return out
@@ -429,7 +598,13 @@ export function createSidebar({
 
     const caret = document.createElement("span")
     caret.className = "sb-caret"
-    if (node.isDir) caret.textContent = state.collapsed.has(node.path) ? "▸" : "▾"
+    if (node.isDir) {
+      caret.textContent = state.loading.has(node.path)
+        ? "…"
+        : state.collapsed.has(node.path)
+          ? "▸"
+          : "▾"
+    }
 
     const label = document.createElement("span")
     label.className = "sb-label"
@@ -439,8 +614,12 @@ export function createSidebar({
 
     button.addEventListener("click", () => {
       if (node.isDir) {
-        if (state.collapsed.has(node.path)) state.collapsed.delete(node.path)
-        else state.collapsed.add(node.path)
+        if (state.collapsed.has(node.path)) {
+          state.collapsed.delete(node.path)
+          state.failedDirs.delete(node.path)
+        } else {
+          state.collapsed.add(node.path)
+        }
         render()
       } else {
         onOpen?.(node)
@@ -667,12 +846,19 @@ export function createSidebar({
   }
 
   return {
-    setTree(root, nodes) {
+    setTree(root, nodes, marker = null) {
+      state.generation += 1
+      state.revealSeq += 1
+      state.loading.clear()
+      state.failedDirs.clear()
       state.root = root
+      state.rootMarker = marker
       // 后端只按字节序给个稳定顺序，真正的显示顺序在这里定，浏览器端也一样
       state.nodes = sortTree([...(nodes || [])])
-      // 默认全部折叠：只露出最外层，深层目录要展开自己点（或按头部的"全部展开"）
-      state.collapsed = new Set(allDirPaths(state.nodes))
+      // 默认全部折叠：只露出最外层，深层目录要展开自己点。
+      // childrenLoaded=false 的目录只有在用户展开时才会去磁盘读取。
+      state.knownDirs = new Set(allDirPaths(state.nodes))
+      state.collapsed = new Set(state.knownDirs)
       state.pending = null
       state.pendingEl = null
       mount.hidden = !state.visible
@@ -691,10 +877,20 @@ export function createSidebar({
     get visible() {
       return !!state.root && state.visible
     },
-    /** 新建 / 删除后刷新，保留折叠状态 */
+    /** 新建 / 删除后的旧接口：浏览器静态树仍可用；桌面端走 applyListing 单层更新 */
     updateTree(nodes) {
       state.nodes = sortTree([...(nodes || [])])
       render()
+    },
+    /** 后端某一层有变化时调用，只替换对应目录，不重建整棵树 */
+    applyListing(listing) {
+      const ok = applyListing(listing)
+      if (ok) render()
+      return ok
+    },
+    /** 轮询要检查的目录：根目录 + 所有已经展开读取过的目录 */
+    dirStates() {
+      return loadedDirStates()
     },
     /**
      * 新建成功后直接把节点插进树里，别等整棵树重扫完才显示。
@@ -708,13 +904,23 @@ export function createSidebar({
         siblings = state.nodes
       } else {
         const parent = findNode(state.nodes, dir)
-        if (parent?.isDir) siblings = parent.children
+        if (parent?.isDir) {
+          parent.children ||= []
+          siblings = parent.children
+        }
       }
       if (!siblings) return false
 
+      // 新建的目录本身还没读过，展开它时再去磁盘拿内容
+      if (entry.isDir) {
+        entry.childrenLoaded = false
+        state.knownDirs.add(entry.path)
+        state.collapsed.add(entry.path)
+      }
       siblings.push(entry)
       sortTree(siblings)
-      // 刚建在折叠的文件夹里时，把父目录展开，不然新行看不见
+      // 刚建在折叠的文件夹里时，把父目录展开，不然新行看不见。
+      // 父目录若尚未加载，flatten 会触发 ensureDirectory，不会丢掉已有文件。
       state.collapsed.delete(dir)
       render()
 
@@ -730,38 +936,61 @@ export function createSidebar({
     },
     setActive(path) {
       state.active = path
-      if (!state.root) return
-      // 默认全折叠的情况下，当前文件可能藏在深处：把它上面的目录逐层展开
+      state.revealSeq += 1
+      const seq = state.revealSeq
+      if (!state.root) return Promise.resolve(false)
+      // 已加载的部分直接定位；找不到再沿着路径按需读父目录
       const trail = path ? findTrail(state.nodes, path) : null
-      if (trail) for (const dir of trail) state.collapsed.delete(dir)
+      if (trail) {
+        for (const dir of trail) state.collapsed.delete(dir)
+        render()
+        const at = state.flat.findIndex((e) => e.kind === "row" && e.node.path === path)
+        if (at >= 0) revealIndex(at)
+        return Promise.resolve(at >= 0)
+      }
       render()
-      // 展开出来还得滚到看得见的地方，否则还得自己找
-      const at = path ? state.flat.findIndex((e) => e.kind === "row" && e.node.path === path) : -1
-      if (at >= 0) revealIndex(at)
+      return path ? revealDeep(path, false, seq) : Promise.resolve(false)
     },
     /**
      * 展开并滚到某个路径，**不动当前选中的文件**。
      * 全局搜索命中文件夹时用它：命中的是目录，不该把正在编辑的文件高亮弄丢。
      */
     revealPath(path) {
-      if (!state.root || !path) return false
+      if (!state.root || !path) return Promise.resolve(false)
+      state.revealSeq += 1
+      const seq = state.revealSeq
       const trail = findTrail(state.nodes, path)
-      if (!trail) return false
-      for (const dir of trail) state.collapsed.delete(dir)
-      // 目标自己也是文件夹，顺手展开，直接看到里面的内容
-      state.collapsed.delete(path)
-      render()
-      const at = state.flat.findIndex((e) => e.kind === "row" && e.node.path === path)
-      if (at >= 0) revealIndex(at)
-      return true
+      if (trail) {
+        for (const dir of trail) state.collapsed.delete(dir)
+        state.collapsed.delete(path)
+        render()
+        const target = findNode(state.nodes, path)
+        const ready = target?.isDir && target.childrenLoaded === false
+          ? ensureDirectory(path)
+          : Promise.resolve(true)
+        return ready.then(() => {
+          if (seq !== state.revealSeq) return false
+          render()
+          const at = state.flat.findIndex((e) => e.kind === "row" && e.node.path === path)
+          if (at >= 0) revealIndex(at)
+          return at >= 0
+        })
+      }
+      return revealDeep(path, true, seq)
     },
     close() {
+      state.generation += 1
+      state.revealSeq += 1
+      state.loading.clear()
+      state.failedDirs.clear()
       state.root = null
+      state.rootMarker = null
       state.nodes = []
       state.active = null
       state.pending = null
       state.pendingEl = null
       state.collapsed.clear()
+      state.knownDirs.clear()
       state.flat = []
       state.listEl = null
       state.spaceEl = null

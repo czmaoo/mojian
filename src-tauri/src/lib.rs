@@ -2,7 +2,7 @@ mod api;
 mod git;
 mod sync;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
@@ -54,6 +54,10 @@ pub struct Node {
     // 文件节点没有孩子，省掉 4 万个空数组（4 万文件能少传 ~400 KB）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<Node>,
+    /// false 表示这是一个还没展开读取的目录，前端需要时再调 list_markdown_dir。
+    /// 老的递归扫描会把所有节点标成 true，两种接口可以共用同一个结构。
+    #[serde(rename = "childrenLoaded")]
+    children_loaded: bool,
 }
 
 /// 读一个 UTF-8 文本文件
@@ -299,6 +303,7 @@ fn scan(dir: &Path, depth: usize) -> Vec<Node> {
                     path: path.to_string_lossy().to_string(),
                     is_dir: true,
                     children,
+                    children_loaded: true,
                 });
             }
         } else if file_type.is_file() {
@@ -313,6 +318,7 @@ fn scan(dir: &Path, depth: usize) -> Vec<Node> {
                     path: path.to_string_lossy().to_string(),
                     is_dir: false,
                     children: Vec::new(),
+                    children_loaded: true,
                 });
             }
         }
@@ -340,8 +346,148 @@ async fn list_markdown_tree(root: String) -> Result<Vec<Node>, String> {
     .map_err(|e| format!("扫描失败: {e}"))?
 }
 
-/// 只给前端判断"树变没变"用的轻量指纹：不读正文，不序列化整棵树。
-/// 前端隔几秒问一次，没变就不重扫；在访达里新建 / 改名 / 删除都能被发现。
+/// 单层目录快照。marker 是目录本身的版本号，不需要读取子项就能比较。
+#[derive(Serialize)]
+pub struct DirListing {
+    path: String,
+    marker: String,
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+pub struct DirProbe {
+    path: String,
+    marker: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+/// 只读一层：子目录全部保留（不递归判断里面有没有 md），文件仍只收 Markdown / 文本。
+/// 10 万个杂项文件也只会产生一次 read_dir，不会因为打开工作区就把整棵树遍历完。
+fn scan_shallow(dir: &Path) -> Result<Vec<Node>, String> {
+    let mut dirs: Vec<Node> = Vec::new();
+    let mut files: Vec<Node> = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取目录失败: {e}"))?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+
+        if file_type.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            dirs.push(Node {
+                name,
+                path: path.to_string_lossy().to_string(),
+                is_dir: true,
+                children: Vec::new(),
+                children_loaded: false,
+            });
+        } else if file_type.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if MD_EXT.contains(&ext.as_str()) {
+                files.push(Node {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    is_dir: false,
+                    children: Vec::new(),
+                    children_loaded: true,
+                });
+            }
+        }
+    }
+
+    dirs.sort_by_key(|n| n.name.to_lowercase());
+    files.sort_by_key(|n| n.name.to_lowercase());
+    dirs.extend(files);
+    Ok(dirs)
+}
+
+/// 本地文件系统的目录 mtime 会在直接子项新建 / 删除 / 改名时变化。
+/// 比较它能省掉绝大多数 read_dir；不支持 mtime 的挂载点退回每次扫描，保证结果正确。
+fn directory_marker(dir: &Path) -> Result<String, String> {
+    let meta = fs::metadata(dir).map_err(|e| format!("读取目录信息失败: {e}"))?;
+    if !meta.is_dir() {
+        return Err("这个路径不是一个文件夹".to_string());
+    }
+    let Ok(modified) = meta.modified() else {
+        return Ok(format!("unknown:{}", meta.len()));
+    };
+    let since = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok(format!(
+        "{}:{}:{}",
+        since.as_secs(),
+        since.subsec_nanos(),
+        meta.len()
+    ))
+}
+
+fn read_dir_listing(path: &str) -> Result<DirListing, String> {
+    let dir = PathBuf::from(path);
+    let marker = directory_marker(&dir)?;
+    let nodes = scan_shallow(&dir)?;
+    Ok(DirListing {
+        path: path.to_string(),
+        marker,
+        nodes,
+    })
+}
+
+/// 展开一个目录时读取它的直接子项。
+#[tauri::command]
+async fn list_markdown_dir(path: String) -> Result<DirListing, String> {
+    tauri::async_runtime::spawn_blocking(move || read_dir_listing(&path))
+        .await
+        .map_err(|e| format!("扫描失败: {e}"))?
+}
+
+/// 批量检查已经加载过的目录。marker 没变的目录只做一次 metadata，不枚举子项；
+/// 返回真正变化的那几层，前端原处替换，不重画整棵树。
+#[tauri::command]
+async fn sync_markdown_dirs(probes: Vec<DirProbe>) -> Result<Vec<DirListing>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut changed = Vec::new();
+        for probe in probes {
+            let dir = PathBuf::from(&probe.path);
+            // 子目录可能刚好被删掉；它的父目录会变化并带回最新列表，这里跳过即可。
+            let Ok(marker) = directory_marker(&dir) else {
+                continue;
+            };
+            let unchanged = !marker.starts_with("unknown:")
+                && probe.marker.as_deref() == Some(marker.as_str());
+            if !probe.force && unchanged {
+                continue;
+            }
+            // 单个目录无权限 / 正被移除，不影响其他目录的同步
+            let Ok(nodes) = scan_shallow(&dir) else {
+                continue;
+            };
+            changed.push(DirListing {
+                path: probe.path,
+                marker,
+                nodes,
+            });
+        }
+        Ok(changed)
+    })
+    .await
+    .map_err(|e| format!("同步目录失败: {e}"))?
+}
+
+/// 老的全树指纹接口保留给兼容与测试；编辑器主流程已经改用上面的单层目录同步。
 fn signature_walk(dir: &Path, depth: usize, hasher: &mut DefaultHasher) -> std::io::Result<()> {
     if depth == 0 {
         return Ok(());
@@ -952,6 +1098,8 @@ pub fn run() {
             reveal_in_os,
             open_url,
             list_markdown_tree,
+            list_markdown_dir,
+            sync_markdown_dirs,
             tree_signature,
             initial_folder,
             search_in_folder,
@@ -1013,6 +1161,43 @@ mod tests {
         let shallow_note = shallow.iter().find(|n| n.name == "笔记").unwrap();
         assert_eq!(shallow_note.children.len(), 1);
         assert_eq!(shallow_note.children[0].children.len(), 0);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn shallow_scan_does_not_descend_and_sync_skips_unchanged_dirs() {
+        let root = std::env::temp_dir().join("mojian_shallow_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("文件夹/更深层")).unwrap();
+        fs::create_dir_all(root.join("纯图片目录")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("根.md"), "root").unwrap();
+        fs::write(root.join("图片.png"), "not really an image").unwrap();
+        fs::write(root.join("文件夹/更深层/深.md"), "deep").unwrap();
+        fs::write(root.join("纯图片目录/a.jpg"), "jpg").unwrap();
+
+        let listing = read_dir_listing(root.to_str().unwrap()).unwrap();
+        let names: Vec<_> = listing.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["文件夹", "纯图片目录", "根.md"]);
+        let folder = listing.nodes.iter().find(|n| n.name == "文件夹").unwrap();
+        assert!(!folder.children_loaded, "单层扫描不能提前读取子目录");
+        assert!(folder.children.is_empty());
+
+        let probes = vec![DirProbe {
+            path: root.to_string_lossy().to_string(),
+            marker: Some(listing.marker.clone()),
+            force: false,
+        }];
+        let unchanged = tauri::async_runtime::block_on(sync_markdown_dirs(probes)).unwrap();
+        assert!(unchanged.is_empty(), "目录版本没变时不应重新枚举");
+
+        fs::write(root.join("新增.md"), "new").unwrap();
+        let changed = read_dir_listing(root.to_str().unwrap()).unwrap();
+        assert!(
+            changed.nodes.iter().any(|n| n.name == "新增.md"),
+            "新增文件下一次读取必须出现"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

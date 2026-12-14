@@ -49,8 +49,7 @@ let sidebar = null
 let gitPanel = null
 let workspaceMenu = null
 let currentTree = []
-// 目录指纹：只在变的时候才重扫整棵树，避免每两秒传一次完整文件列表
-let treeSignature = null
+// 已加载目录的后台同步去重：同一时刻只跑一批
 let treeSyncing = false
 const fileCache = new Map()
 
@@ -714,12 +713,11 @@ async function reportError(err, title) {
 
 // ---------- 文件夹 / 工作区 ----------
 
-function applyFolder(root, nodes) {
+function applyFolder(root, nodes, marker = null) {
   // 排序只在这里做一次，firstFile / 侧边栏 / 浏览器兜底搜索看到的是同一个顺序
   currentTree = sortTree(nodes || [])
   fileCache.clear()
-  treeSignature = null
-  sidebar?.setTree(root, currentTree)
+  sidebar?.setTree(root, currentTree, marker)
   // 主动打开文件夹时总是把面板亮出来，别让人以为没打开
   setSidebarVisible(true)
   if (currentPath) sidebar?.setActive(currentPath)
@@ -785,7 +783,6 @@ async function switchWorkspace(path, { openFirst = true } = {}) {
   // 3. 关掉工作区
   if (!path) {
     currentTree = []
-    treeSignature = null
     fileCache.clear()
     sidebar?.close()
     replaceAllTabs([{ text: WELCOME, name: "未命名.md", path: null, dirty: false }], 0)
@@ -793,11 +790,14 @@ async function switchWorkspace(path, { openFirst = true } = {}) {
     return
   }
 
-  // 4. 读目录；读不出来就退回上一个工作区，别把界面留在半截状态
+  // 4. 只读根目录这一层；子目录等用户展开时再读
   let nodes = []
+  let marker = null
   if (isTauri) {
     try {
-      nodes = await invoke("list_markdown_tree", { root: path })
+      const listing = await invoke("list_markdown_dir", { path })
+      nodes = listing.nodes
+      marker = listing.marker
     } catch (err) {
       await reportError(err, "打开工作区失败")
       activeWorkspace = previous
@@ -820,14 +820,14 @@ async function switchWorkspace(path, { openFirst = true } = {}) {
       [{ text: first ? "" : WELCOME, name: first ? first.name : "未命名.md", path: null, dirty: false }],
       0
     )
-    applyFolder(path, tree)
+    applyFolder(path, tree, marker)
     if (first) await openFromTree(first)
     saveSession()
     return
   }
 
   // 6. 侧边栏跟上
-  applyFolder(path, sortTree(nodes || []))
+  applyFolder(path, sortTree(nodes || []), marker)
   if (currentPath) sidebar?.setActive(currentPath)
   saveSession()
 }
@@ -927,30 +927,30 @@ async function openFromTree(node) {
 
 // ---------- 新建文件 / 文件夹 ----------
 
-/** 重新扫描当前文件夹，保留折叠状态 */
+/** 重新读取已经展开的目录；没展开过的目录不碰。 */
 async function refreshTree() {
   const root = sidebar?.root
   if (!isTauri || !root || sidebar.hasPending()) return
-  const nodes = await invoke("list_markdown_tree", { root })
-  currentTree = nodes
-  sidebar.updateTree(nodes)
-  treeSignature = await invoke("tree_signature", { root }).catch(() => null)
+  const probes = sidebar.dirStates().map((probe) => ({ ...probe, force: true }))
+  const listings = await invoke("sync_markdown_dirs", { probes })
+  for (const listing of listings) sidebar.applyListing(listing)
   gitPanel?.touch()
 }
 
 /**
  * 外部（访达 / 资源管理器 / git 拉取）改动了文件后同步文件树。
- * 先问一个很便宜的目录指纹，只有变了才真正重扫；正在行内输入名字时跳过，
- * 免得把用户打到一半的字冲掉。
+ * 后端只比较已加载目录的版本号，没变化的目录不会枚举子项；返回哪层就替换哪层。
+ * 正在行内输入名字时跳过，免得把用户打到一半的字冲掉。
  */
 async function syncTreeIfChanged() {
   const root = sidebar?.root
   if (!isTauri || !root || treeSyncing || sidebar.hasPending()) return
   treeSyncing = true
   try {
-    const signature = await invoke("tree_signature", { root })
-    if (signature === treeSignature) return
-    await refreshTree()
+    const probes = sidebar.dirStates()
+    const listings = await invoke("sync_markdown_dirs", { probes })
+    for (const listing of listings) sidebar.applyListing(listing)
+    if (listings.length) gitPanel?.touch()
   } catch {
     /* 检测失败静默跳过，别为此弹窗打扰 */
   } finally {
@@ -1492,6 +1492,7 @@ sidebar = createSidebar({
   onDelete: deleteEntry,
   onReveal: revealEntry,
   onRefresh: refreshTree,
+  onLoadDir: (path) => invoke("list_markdown_dir", { path }),
   native: isTauri,
   onVisibilityChange: () => syncSidebarButton(),
   // 标题就是工作区入口，点一下换一个区
@@ -1507,7 +1508,7 @@ sidebar = createSidebar({
 })
 
 // 外部改动感知：切回窗口立刻查一次，窗口一直开着时低频轮询。
-// 指纹命令本身很轻，而且只在真的变化时才会重扫并重建树。
+// 只检查已加载目录的版本号，不再递归遍历整个工作区。
 if (isTauri) {
   window.addEventListener("focus", () => syncTreeIfChanged())
   document.addEventListener("visibilitychange", () => {
@@ -1538,8 +1539,9 @@ gitPanel = createGitPanel({
   // 新电脑上克隆完直接把那个文件夹打开
   onCloned: async (path) => {
     try {
-      const nodes = await invoke("list_markdown_tree", { root: path })
-      applyFolder(path, nodes)
+      const listing = await invoke("list_markdown_dir", { path })
+      const nodes = listing.nodes
+      applyFolder(path, nodes, listing.marker)
       if (isPristine(activeTab())) {
         const first = firstFile(nodes)
         if (first) await openFromTree(first)
@@ -1742,7 +1744,8 @@ async function openHit(hit, query) {
   // 文件夹命中：不打开文件，在侧栏里展开并滚过去
   if (hit.kind === "dir") {
     if (isMobile()) setDrawer(true)
-    if (sidebar.revealPath?.(hit.path)) return
+    const found = await sidebar.revealPath?.(hit.path)
+    if (found) return
     // 树里没有了（刚被改名 / 删掉），别静悄悄地什么也不做
     await reportError(`没找到文件夹「${hit.name}」，可能刚被改名或删掉了。`, "定位失败")
     return
@@ -1795,9 +1798,9 @@ paintWorkspaceName()
 
 if (isTauri) {
   if (activeWorkspace) {
-    invoke("list_markdown_tree", { root: activeWorkspace })
-      .then((nodes) => {
-        sidebar?.setTree(activeWorkspace, nodes)
+    invoke("list_markdown_dir", { path: activeWorkspace })
+      .then((listing) => {
+        sidebar?.setTree(activeWorkspace, listing.nodes, listing.marker)
         if (currentPath) sidebar?.setActive(currentPath)
         gitPanel?.touch()
       })
